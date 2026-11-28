@@ -45,6 +45,8 @@ class FakeAudioContext {
 type PlayerInternals = {
   _spPosition: number;
   _spBuffer: Float32Array | null;
+  _loopBandStart: number;
+  _loopBandEnd: number;
 };
 
 function internals(p: AudioPlayer): PlayerInternals {
@@ -55,6 +57,20 @@ function ramp(frames: number, channels = 2, offset = 0): Float32Array {
   const out = new Float32Array(frames * channels);
   for (let i = 0; i < out.length; i++) out[i] = offset + i;
   return out;
+}
+
+/** Drive one ScriptProcessor callback with `frames` of stereo silence. */
+function tickSP(p: AudioPlayer, frames = 128): void {
+  const node = p.node as { onaudioprocess: ((e: unknown) => void) | null };
+  const L = new Float32Array(frames);
+  const R = new Float32Array(frames);
+  node.onaudioprocess!({
+    outputBuffer: {
+      length: frames,
+      numberOfChannels: 2,
+      getChannelData: (c: number) => (c === 0 ? L : R),
+    },
+  });
 }
 
 describe("AudioPlayer (ScriptProcessor fallback)", () => {
@@ -188,5 +204,56 @@ describe("AudioPlayer (ScriptProcessor fallback)", () => {
     player.swap(ramp(600, 1), 1);
     expect(player.channels).toBe(1);
     expect(player.frameCount).toBe(600);
+  });
+
+  // ── loop band (SP fallback) ──────────────────────────────────────────
+  // Regression: setLoopBand used to postMessage to the worklet only, so
+  // on the ScriptProcessor path (non-secure contexts — plain HTTP to a
+  // LAN IP) the call was a silent no-op. The UI armed the region but
+  // playback ran past the band end. The main-thread `_loopBand*` mirror
+  // + SP wrap path must honour the band the same way the worklet does.
+
+  it("setLoopBand arms the SP wrap region and snaps an out-of-band playhead", () => {
+    // Need a buffer long enough that a 100 ms band fits (the default
+    // 1000-frame fixture is only ~21 ms).
+    player.swap(ramp(SAMPLE_RATE), 2); // 1 s
+    internals(player)._spPosition = 900;
+    player.setLoopBand(0.1, 0.2); // ~4800..9600 frames at 48 kHz
+    const start = Math.round(0.1 * SAMPLE_RATE);
+    const end = Math.round(0.2 * SAMPLE_RATE);
+    expect(internals(player)._loopBandStart).toBe(start);
+    expect(internals(player)._loopBandEnd).toBe(end);
+    // Was at 900, before the band → snapped to start.
+    expect(internals(player)._spPosition).toBe(start);
+  });
+
+  it("SP playback wraps at the band end instead of running past it", () => {
+    player.swap(ramp(SAMPLE_RATE), 2);
+    const start = Math.round(0.1 * SAMPLE_RATE);
+    const end = Math.round(0.2 * SAMPLE_RATE);
+    player.setLoopBand(0.1, 0.2);
+    // Park just before the band end so one 128-frame tick must wrap.
+    internals(player)._spPosition = end - 10;
+    tickSP(player, 128);
+    const pos = internals(player)._spPosition;
+    // Must land back inside the band, never past end or at full-buffer.
+    expect(pos).toBeGreaterThanOrEqual(start);
+    expect(pos).toBeLessThan(end);
+    // And well short of the old "ran past the band" failure mode.
+    expect(pos).toBeLessThan(end + 128);
+  });
+
+  it("clearLoopBand restores full-buffer wrap on the SP path", () => {
+    player.swap(ramp(SAMPLE_RATE), 2);
+    player.setLoopBand(0.1, 0.2);
+    player.clearLoopBand();
+    expect(internals(player)._loopBandStart).toBe(-1);
+    expect(internals(player)._loopBandEnd).toBe(-1);
+    // With no band and loop on, a tick near the buffer end wraps via the
+    // seam (lands near regionStart+seam, then advances the rest of the
+    // block) — never stays at the end.
+    internals(player)._spPosition = player.frameCount - 10;
+    tickSP(player, 128);
+    expect(internals(player)._spPosition).toBeLessThan(SAMPLE_RATE * 0.05 + 128);
   });
 });

@@ -2120,7 +2120,8 @@ var COMMAND_NAMES = [
   "analysis_tap",
   "audio_in",
   "bounce",
-  "oneshot"
+  "oneshot",
+  "extension_tool"
 ];
 var EVENT_NAMES = [
   "init_ack",
@@ -2151,10 +2152,13 @@ var EVENT_NAMES = [
   "bounce_ready",
   "bounce_failed",
   "oneshot_ready",
+  "oneshot_slice",
+  "oneshot_done",
   "oneshot_failed",
   "analysis_state",
   "audio_in_ack",
-  "analysis_update"
+  "analysis_update",
+  "tool_result"
 ];
 
 // config/enums.ts

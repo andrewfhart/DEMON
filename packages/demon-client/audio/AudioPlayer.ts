@@ -180,11 +180,15 @@ export class AudioPlayer {
   private _spPairLive: Float32Array = new Float32Array(0);
   private _gainRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Loop + seek state. The worklet path owns its own copy of `loop` (set
-  // via postMessage); these fields are the main-thread mirror so the SP
-  // fallback path can read them directly. _spEndSignaled is the SP-path
-  // equivalent of the worklet's _endSignaled one-shot.
+  // Loop + seek state. The worklet path owns its own copy of `loop` /
+  // loopBand (set via postMessage); these fields are the main-thread
+  // mirror so the SP fallback path can read them directly. Band ends
+  // are in frames; -1 = no band (full-buffer wrap subject to `_loop`).
+  // _spEndSignaled is the SP-path equivalent of the worklet's
+  // _endSignaled one-shot.
   private _loop = true;
+  private _loopBandStart = -1;
+  private _loopBandEnd = -1;
   private _spEndSignaled = false;
   private _endOfBufferListeners: Set<() => void> = new Set();
 
@@ -623,15 +627,21 @@ export class AudioPlayer {
     }
   }
 
-  /** Lock playback to a sub-region of the buffer. The AudioWorklet wraps
-   *  end→start each time the playhead reaches `endSec`. Pure client-side
-   *  loop — the engine keeps generating linearly and writing slices into
-   *  the same buffer, so what plays inside the band is whatever lives
-   *  there now (regenerated audio on subsequent laps; original source
-   *  in regions generation hasn't touched yet).
+  /** Lock playback to a sub-region of the buffer. The AudioWorklet (and
+   *  the ScriptProcessor fallback) wrap end→start each time the
+   *  playhead reaches `endSec`. Pure client-side loop — the engine
+   *  keeps generating linearly and writing slices into the same buffer,
+   *  so what plays inside the band is whatever lives there now
+   *  (regenerated audio on subsequent laps; original source in regions
+   *  generation hasn't touched yet).
    *
    *  Pass min 30 ms band — anything shorter spins the wrap path tight
    *  enough to be perceived as silence. Out-of-range values are clamped.
+   *
+   *  The main-thread `_loopBand*` mirror is the source of truth for the
+   *  SP fallback (non-secure contexts have no AudioWorklet, so a
+   *  postMessage-only path would silently no-op and the playhead would
+   *  run past the band end — the UX-armed-but-playback-ignores bug).
    */
   setLoopBand(startSec: number, endSec: number): void {
     if (this.frameCount === 0) return;
@@ -643,6 +653,16 @@ export class AudioPlayer {
       startFrames + Math.floor(SAMPLE_RATE * 0.03),
       Math.min(this.frameCount, Math.round(endSec * SAMPLE_RATE)),
     );
+    this._loopBandStart = startFrames;
+    this._loopBandEnd = endFrames;
+    this._spEndSignaled = false;
+    // Snap an out-of-band playhead to the band start so the next
+    // process block plays from where the operator pointed (mirrors the
+    // worklet setLoopBand handler).
+    if (this._spPosition < startFrames || this._spPosition >= endFrames) {
+      this._spPosition = startFrames;
+      this.positionSec = startFrames / SAMPLE_RATE;
+    }
     if (this._useWorklet && this.node) {
       (this.node as AudioWorkletNode).port.postMessage({
         type: "setLoopBand",
@@ -655,6 +675,8 @@ export class AudioPlayer {
   /** Remove any active band loop; playback resumes wrapping at
    *  end-of-buffer (subject to `setLoop`). */
   clearLoopBand(): void {
+    this._loopBandStart = -1;
+    this._loopBandEnd = -1;
     if (this._useWorklet && this.node) {
       (this.node as AudioWorkletNode).port.postMessage({
         type: "clearLoopBand",
@@ -998,10 +1020,18 @@ export class AudioPlayer {
       return;
     }
     const nFrames = this.frameCount;
-    // Mirror the worklet's loop-seam crossfade so non-secure-context playback
-    // (ScriptProcessor fallback) gets the same smooth wrap.
+    // Mirror the worklet's band/full-buffer region + seam crossfade so
+    // non-secure-context playback (ScriptProcessor fallback) gets the
+    // same wrap. A band always loops; the full buffer loops only when
+    // `_loop` is on.
+    const bandActive =
+      this._loopBandStart >= 0 && this._loopBandEnd > this._loopBandStart;
+    const regionStart = bandActive ? this._loopBandStart : 0;
+    const regionEnd = bandActive ? this._loopBandEnd : nFrames;
+    const regionLen = regionEnd - regionStart;
+    const wrapping = bandActive || this._loop;
     const seamFadeLen = Math.max(1, Math.floor(this.ctx.sampleRate * 0.05));
-    const seam = Math.min(seamFadeLen, Math.floor(nFrames / 4));
+    const seam = Math.min(seamFadeLen, Math.floor(regionLen / 4));
     const outChs: Float32Array[] = [];
     for (let c = 0; c < output.numberOfChannels; c++) {
       outChs.push(output.getChannelData(c));
@@ -1022,7 +1052,7 @@ export class AudioPlayer {
     const volAlpha = this._spOverlayVolAlpha;
     let pos = this._spPosition;
     for (let i = 0; i < frames; i++) {
-      if (!this._loop && pos >= nFrames - 1) {
+      if (!wrapping && pos >= nFrames - 1) {
         for (let c = 0; c < outChs.length; c++) outChs[c][i] = 0;
         if (!this._spEndSignaled) {
           this._spEndSignaled = true;
@@ -1030,10 +1060,11 @@ export class AudioPlayer {
         }
         continue;
       }
-      const inSeam = this._loop && seam > 0 && nFrames - pos <= seam;
-      const distFromEnd = inSeam ? nFrames - pos : 0;
+      const distFromEnd = regionEnd - pos;
+      const inSeam =
+        wrapping && seam > 0 && distFromEnd > 0 && distFromEnd <= seam;
       const seamT = inSeam ? (seam - distFromEnd) / seam : 0;
-      const headPos = inSeam ? seam - distFromEnd : 0;
+      const headPos = inSeam ? regionStart + (seam - distFromEnd) : 0;
       if (inSeam) {
         for (let c = 0; c < outChs.length; c++) {
           const cc = Math.min(c, ch - 1);
@@ -1072,7 +1103,9 @@ export class AudioPlayer {
         }
       }
       pos++;
-      if (pos >= nFrames) pos = this._loop ? seam : nFrames;
+      if (pos >= regionEnd) {
+        pos = wrapping ? regionStart + seam : nFrames;
+      }
     }
     this._spPosition = pos;
     this.positionSec = this._spPosition / SAMPLE_RATE;
@@ -1087,9 +1120,15 @@ export class AudioPlayer {
     const ch = this.channels;
     const nPairs = ch >> 1;
     const nFrames = this.frameCount;
+    const bandActive =
+      this._loopBandStart >= 0 && this._loopBandEnd > this._loopBandStart;
+    const regionStart = bandActive ? this._loopBandStart : 0;
+    const regionEnd = bandActive ? this._loopBandEnd : nFrames;
+    const regionLen = regionEnd - regionStart;
+    const wrapping = bandActive || this._loop;
     const sr = this.ctx ? this.ctx.sampleRate : SAMPLE_RATE;
     const seamFadeLen = Math.max(1, Math.floor(sr * 0.05));
-    const seam = Math.min(seamFadeLen, Math.floor(nFrames / 4));
+    const seam = Math.min(seamFadeLen, Math.floor(regionLen / 4));
     const outChs: Float32Array[] = [];
     for (let c = 0; c < output.numberOfChannels; c++) {
       outChs.push(output.getChannelData(c));
@@ -1111,7 +1150,7 @@ export class AudioPlayer {
     }
     let pos = this._spPosition;
     for (let i = 0; i < frames; i++) {
-      if (!this._loop && pos >= nFrames - 1) {
+      if (!wrapping && pos >= nFrames - 1) {
         for (let c = 0; c < outChs.length; c++) outChs[c][i] = 0;
         if (!this._spEndSignaled) {
           this._spEndSignaled = true;
@@ -1119,10 +1158,11 @@ export class AudioPlayer {
         }
         continue;
       }
-      const inSeam = this._loop && seam > 0 && nFrames - pos <= seam;
-      const distFromEnd = inSeam ? nFrames - pos : 0;
+      const distFromEnd = regionEnd - pos;
+      const inSeam =
+        wrapping && seam > 0 && distFromEnd > 0 && distFromEnd <= seam;
       const seamT = inSeam ? (seam - distFromEnd) / seam : 0;
-      const headPos = inSeam ? seam - distFromEnd : 0;
+      const headPos = inSeam ? regionStart + (seam - distFromEnd) : 0;
       smoothPairGains(live, targets, alpha);
       for (let c = 0; c < outChs.length; c++) outChs[c][i] = 0;
       for (let k = 0; k < nPairs; k++) {
@@ -1157,7 +1197,9 @@ export class AudioPlayer {
         }
       }
       pos++;
-      if (pos >= nFrames) pos = this._loop ? seam : nFrames;
+      if (pos >= regionEnd) {
+        pos = wrapping ? regionStart + seam : nFrames;
+      }
     }
     this._spPosition = pos;
     this.positionSec = this._spPosition / SAMPLE_RATE;

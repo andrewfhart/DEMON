@@ -168,3 +168,30 @@ test("sanitizeChannelGains and smoothPairGains", () => {
   for (let i = 0; i < 60; i++) smoothPairGains(live, [0, 2], 0.5);
   assert.ok(Math.abs(live[0]) < 1e-6 && Math.abs(live[1] - 2) < 1e-6);
 });
+
+test("setLoopBand wraps the playhead at the band end (stereo)", () => {
+  const frames = SR; // 1 s
+  const buf = makeBuffer(frames, 2);
+  const p = makeProcessor(buf.slice(), 2);
+  const start = Math.round(0.5 * SR);
+  const end = Math.round(0.6 * SR);
+  p._onmessage({ type: "setLoopBand", startFrames: start, endFrames: end });
+  p._onmessage({ type: "seek", positionFrames: end - 10 });
+  runBlock(p);
+  assert.ok(p.position >= start && p.position < end,
+    `expected wrap into band, got ${p.position}`);
+});
+
+test("setLoopBand wraps the playhead at the band end (multichannel pairs)", () => {
+  const frames = SR;
+  const ch = 10;
+  const buf = makeBuffer(frames, ch);
+  const p = makeProcessor(buf.slice(), ch);
+  const start = Math.round(0.5 * SR);
+  const end = Math.round(0.6 * SR);
+  p._onmessage({ type: "setLoopBand", startFrames: start, endFrames: end });
+  p._onmessage({ type: "seek", positionFrames: end - 10 });
+  runBlock(p);
+  assert.ok(p.position >= start && p.position < end,
+    `expected wrap into band, got ${p.position}`);
+});
